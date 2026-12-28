@@ -15,6 +15,7 @@ import shutil
 import socketserver
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -445,6 +446,21 @@ class OverrideStoreTests(unittest.TestCase):
         self.assertTrue(set(data["overrides"]).issubset({"critique", "implement"}))
 
 
+def run_sidecar_fixture(ready: Path) -> int:
+    """Run the real CLI, signalling only after its initial seek and first poll."""
+    sidecar = load_script("sidecar_fixture", SIDECAR)
+    drain = sidecar.drain_new_lines
+
+    def first_poll(handle, discarding):
+        result = drain(handle, discarding)
+        sidecar.drain_new_lines = drain
+        ready.touch()
+        return result
+
+    sidecar.drain_new_lines = first_poll
+    return sidecar.main()
+
+
 class CodexSidecarTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -465,6 +481,7 @@ class CodexSidecarTests(unittest.TestCase):
         for process in self.processes:
             if process.poll() is None:
                 process.terminate()
+            if not process.stdout.closed or not process.stderr.closed:
                 try:
                     process.communicate(timeout=2)
                 except subprocess.TimeoutExpired:
@@ -510,10 +527,14 @@ class CodexSidecarTests(unittest.TestCase):
         finally:
             os.close(descriptor)
 
-    def launch(self, *, idle_exit: str = "2") -> subprocess.Popen[str]:
+    def launch(self, *, idle_exit: str = "2", expect_tail: bool = True) -> subprocess.Popen[str]:
+        # The lock precedes the initial EOF snapshot. Writing at lock acquisition
+        # can turn the first test event into pre-existing history.
+        ready = self.home / f"ready-{len(self.processes)}"
+        entry = [__file__, "--sidecar-fixture", str(ready)] if expect_tail else [str(SIDECAR)]
         process = subprocess.Popen(
             [
-                "python3", "-B", str(SIDECAR), "--id", "sidecar-run", "--session", str(self.rollout),
+                "python3", "-B", *entry, "--id", "sidecar-run", "--session", str(self.rollout),
                 "--turn", "turn-1", "--poll", "0.01", "--idle-exit", idle_exit,
             ],
             env=self.env,
@@ -522,12 +543,14 @@ class CodexSidecarTests(unittest.TestCase):
             stderr=subprocess.PIPE,
         )
         self.processes.append(process)
+        if expect_tail:
+            self.assertTrue(self.wait_for(ready.exists), "sidecar did not finish its first poll")
         self.assertTrue(self.wait_for(self.lock_is_held), "sidecar did not acquire its lock")
         return process
 
     def wait_for(self, predicate, timeout: float = 2.0) -> bool:
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
             if predicate():
                 return True
             time.sleep(0.01)
@@ -562,10 +585,15 @@ class CodexSidecarTests(unittest.TestCase):
         self.assertFalse(self.lock_path().exists())
 
     def test_session_activity_stays_live_across_turns_and_turnless_events(self):
+        self.write_event("turn_context", "historical-turn")
+        initial_size = self.rollout.stat().st_size
         process = self.launch()
+        self.assertFalse(self.lease_path().exists(), "history must not count as new activity")
         self.write_event("turn_context", "turn-1")
         self.assertTrue(self.wait_for(lambda: self.lease_path().exists()))
-        first_at = json.loads(self.lease_path().read_text())["at"]
+        first = json.loads(self.lease_path().read_text())
+        self.assertEqual(first["startOffset"], initial_size)
+        first_at = first["at"]
 
         self.write_event("turn_context", "turn-2")
         self.assertTrue(self.wait_for(
@@ -603,7 +631,7 @@ class CodexSidecarTests(unittest.TestCase):
         self.assertIsNone(process.poll())
 
     def test_idle_exit_never_marks_the_run_done(self):
-        process = self.launch(idle_exit="0.08")
+        process = self.launch(idle_exit="0.08", expect_tail=False)
         stdout, stderr = process.communicate(timeout=2)
         self.assertEqual(process.returncode, 0, stderr)
         self.assertEqual(self.data()["status"], "running")
@@ -614,7 +642,7 @@ class CodexSidecarTests(unittest.TestCase):
     def test_missing_rollout_exits_without_changing_authoritative_state(self):
         before = self.run_path.read_bytes()
         self.rollout.unlink()
-        process = self.launch(idle_exit="0.08")
+        process = self.launch(idle_exit="0.08", expect_tail=False)
         stdout, stderr = process.communicate(timeout=2)
         self.assertEqual(process.returncode, 0, stdout + stderr)
         self.assertEqual(self.run_path.read_bytes(), before)
@@ -622,7 +650,7 @@ class CodexSidecarTests(unittest.TestCase):
 
     def test_duplicate_and_replaced_file_stop_safely(self):
         primary = self.launch()
-        duplicate = self.launch()
+        duplicate = self.launch(expect_tail=False)
         stdout, stderr = duplicate.communicate(timeout=2)
         self.assertEqual(duplicate.returncode, 3, stdout + stderr)
 
@@ -2952,4 +2980,8 @@ class PackageTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--sidecar-fixture"]:
+        ready = Path(sys.argv[2])
+        del sys.argv[1:3]
+        raise SystemExit(run_sidecar_fixture(ready))
     unittest.main()
