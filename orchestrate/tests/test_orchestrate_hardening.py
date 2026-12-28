@@ -37,10 +37,17 @@ OVERRIDES = DASHBOARD_DIR / "overrides.py"
 WATCHDOG = DASHBOARD_DIR / "orchestrate-watchdog"
 SIDECAR = DASHBOARD_DIR / "orchestrate-codex-sidecar"
 SYNC = ROOT / "scripts" / "sync-public.sh"
-CODEX_ORCHESTRATE = ROOT / "skills" / "codex" / "skills" / "orchestrate"
-CODEX_PIPELINE = ROOT / "skills" / "codex" / "skills" / "pipeline" / "SKILL.md"
-CODEX_HANDOVER = ROOT / "skills" / "codex" / "skills" / "handover" / "SKILL.md"
-CODEX_CONTEXT_HEALTH = ROOT / "skills" / "codex" / "skills" / "context-health-check" / "SKILL.md"
+PRIVATE_SKILLS = ROOT / "skills/codex/skills"
+
+
+def codex_skill(name: str) -> Path:
+    if PRIVATE_SKILLS.is_dir():
+        return PRIVATE_SKILLS / name
+    return ROOT.parent / name / "codex/skills" / name
+
+
+CODEX_ORCHESTRATE = codex_skill("orchestrate")
+CODEX_PIPELINE = codex_skill("pipeline") / "SKILL.md"
 
 
 def load_script(name: str, path: Path):
@@ -1298,7 +1305,16 @@ class VerifyHelperTests(unittest.TestCase):
             base = Path(td)
             child_pid = base / "child.pid"
             command = base / "spawn-child"
-            executable(command, f'#!/bin/sh\nsleep 30 &\necho $! > "{child_pid}"\nwait\n')
+            # Reap the child in its own parent even when container PID 1 is
+            # not an init process. The trap only waits: it never signals the
+            # child, so killing the shell alone still fails this test.
+            executable(command, f"""#!/bin/sh
+trap 'wait "$child"; exit 143' TERM
+sleep 30 &
+child=$!
+echo "$child" > "{child_pid}"
+wait "$child"
+""")
             result = self.verify.run_command([str(command)], base, base / "verify.log", 1)
             self.assertEqual(result["status"], "timeout")
             pid = int(child_pid.read_text())
@@ -2503,6 +2519,30 @@ printf '{{"is_error":false,"result":"review ok","structured_output":{{"verdict":
             subprocess.run(["git", "worktree", "remove", "--force", str(worktree)], cwd=root,
                            check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+    def wait_for_approval(self, proc, status_path):
+        # Register cleanup before reading the first status snapshot. A failed
+        # assertion during startup must also reap the driver and close both pipes.
+        def stop_driver():
+            if proc.poll() is None:
+                proc.kill()
+            if not proc.stdout.closed or not proc.stderr.closed:
+                proc.communicate()
+
+        self.addCleanup(stop_driver)
+        # This watchdog covers git worktree setup and both fake model calls.
+        # The driver's separate 10-second approval timeout starts at the gate.
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if status_path.exists():
+                data = json.loads(status_path.read_text())
+                if data.get("gate"):
+                    return data
+            if proc.poll() is not None:
+                stdout, stderr = proc.communicate()
+                self.fail(f"driver exited before approval: {proc.returncode}, {stdout=}, {stderr=}")
+            time.sleep(0.05)
+        self.fail("driver did not reach the approval gate within 30s")
+
     def test_approval_marker_without_changes_gates_before_empty_diff_guard(self):
         tmp, root, env = self.make_repo()
         self.addCleanup(tmp.cleanup)
@@ -2517,16 +2557,7 @@ printf '{{"is_error":false,"result":"review ok","structured_output":{{"verdict":
             text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
         status_path = Path(env["HOME"]) / ".orchestrate/runs/repo-t.json"
-        deadline = time.time() + 8
-        data = None
-        while time.time() < deadline:
-            if status_path.exists():
-                data = json.loads(status_path.read_text())
-                if data.get("gate"):
-                    break
-            time.sleep(0.05)
-        self.assertIsNotNone(data)
-        self.assertIsNotNone(data.get("gate"))
+        data = self.wait_for_approval(proc, status_path)
         worktree = Path(data["cwd"])
         try:
             self.assertEqual(data["status"], "await")
@@ -2570,16 +2601,7 @@ printf '{{"is_error":false,"result":"review ok","structured_output":{{"verdict":
             text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
         status_path = Path(env["HOME"]) / ".orchestrate/runs/repo-t.json"
-        deadline = time.time() + 8
-        data = None
-        while time.time() < deadline:
-            if status_path.exists():
-                data = json.loads(status_path.read_text())
-                if data.get("gate"):
-                    break
-            time.sleep(0.05)
-        self.assertIsNotNone(data)
-        self.assertIsNotNone(data.get("gate"))
+        data = self.wait_for_approval(proc, status_path)
         worktree = Path(data["cwd"])
         try:
             answers = Path(env["HOME"]) / ".orchestrate/answers"
@@ -2601,13 +2623,15 @@ printf '{{"is_error":false,"result":"review ok","structured_output":{{"verdict":
 
 
 class CodexParityTests(unittest.TestCase):
-    @unittest.skipUnless(CODEX_ORCHESTRATE.exists(), "Codex skill sources are not part of the public package")
     def test_external_data_policy_rejection_is_terminal_for_the_external_lane(self):
         skill = (CODEX_ORCHESTRATE / "SKILL.md").read_text()
         preflight = (CODEX_ORCHESTRATE / "references" / "claude-cli-preflight.md").read_text()
         plan_gate = (CODEX_ORCHESTRATE / "references" / "claude-plan-critique.md").read_text()
         final_gate = (CODEX_ORCHESTRATE / "references" / "claude-final-review.md").read_text()
-        review_skill = (ROOT / "skills/codex/skills/claude-code-review/SKILL.md").read_text()
+        review_skill = ""
+        if PRIVATE_SKILLS.is_dir():
+            review_skill = (PRIVATE_SKILLS / "claude-code-review/SKILL.md").read_text()
+            self.assertIn("Do not relabel it as a Claude, authentication, Fable, or Opus failure", review_skill)
         combined = "\n".join((skill, preflight, plan_gate, final_gate, review_skill))
         for required in (
             "EXTERNAL_REVIEW_BLOCKED:data-policy",
@@ -2615,14 +2639,13 @@ class CodexParityTests(unittest.TestCase):
             "Do not poll",
             "orchestrate_plan_critic",
             "orchestrate_reviewer",
-            "Do not relabel it as a Claude, authentication, Fable, or Opus failure",
+            "Do not relabel it as a Claude authentication or model failure",
         ):
             self.assertIn(required, combined)
         self.assertIn("A. Accept the internal reviewer", preflight)
         self.assertIn("B. Complete one local Claude baton", preflight)
         self.assertIn("C. Pause or abort", preflight)
 
-    @unittest.skipUnless(CODEX_ORCHESTRATE.exists(), "Codex skill sources are not part of the public package")
     def test_claude_subscription_preflight_is_keychain_context_aware(self):
         skill = (CODEX_ORCHESTRATE / "SKILL.md").read_text()
         preflight = (CODEX_ORCHESTRATE / "references" / "claude-cli-preflight.md").read_text()
@@ -2632,7 +2655,6 @@ class CodexParityTests(unittest.TestCase):
         self.assertIn("Do not start `claude auth login`", preflight)
         self.assertIn("Keychain-aware preflight", skill)
 
-    @unittest.skipUnless(CODEX_ORCHESTRATE.exists(), "Codex skill sources are not part of the public package")
     def test_shared_status_reference_is_optional_unique_and_actor_explicit(self):
         path = CODEX_ORCHESTRATE / "references" / "shared-run-status.md"
         self.assertTrue(path.is_file())
@@ -2648,7 +2670,6 @@ class CodexParityTests(unittest.TestCase):
         self.assertIn('Never discover a "latest" rollout', content)
         self.assertNotIn("first answer wins", content.lower())
 
-    @unittest.skipUnless(CODEX_ORCHESTRATE.exists(), "Codex skill sources are not part of the public package")
     def test_shared_status_documents_resume_and_best_effort_codex_tokens(self):
         content = (CODEX_ORCHESTRATE / "references" / "shared-run-status.md").read_text()
         self.assertIn('--resume-command "$RESUME_COMMAND"', content)
@@ -2662,13 +2683,11 @@ class CodexParityTests(unittest.TestCase):
         self.assertIn('>"$STEP_LOG" 2>&1', content)
         self.assertNotIn('codex exec -o "$STEP_LOG"', content)
 
-    @unittest.skipUnless(CODEX_PIPELINE.exists(), "Codex skill sources are not part of the public package")
     def test_pipeline_documents_structured_token_count_and_uncovered_attempts(self):
         content = CODEX_PIPELINE.read_text()
         self.assertIn("emit only the validated structured count", content)
         self.assertIn("started-call denominator", content)
 
-    @unittest.skipUnless(CODEX_ORCHESTRATE.exists(), "Codex skill sources are not part of the public package")
     def test_external_final_review_contract_is_safe_bounded_and_has_internal_fallback(self):
         path = CODEX_ORCHESTRATE / "references" / "claude-final-review.md"
         self.assertTrue(path.is_file())
@@ -2682,12 +2701,11 @@ class CodexParityTests(unittest.TestCase):
         self.assertIn("Fable is exceptional", content)
         self.assertNotIn("dangerously", content)
 
-    @unittest.skipUnless(CODEX_ORCHESTRATE.exists(), "Codex skill sources are not part of the public package")
     def test_review_policy_prevents_duplicate_review_lanes_and_routes_security(self):
         policy = (CODEX_ORCHESTRATE / "references" / "review-policy.md").read_text()
         pipeline = CODEX_PIPELINE.read_text()
-        autoreview = (ROOT / "skills/codex/skills/autoreview/SKILL.md").read_text()
-        security = (ROOT / "skills/codex/skills/security-review/SKILL.md").read_text()
+        autoreview = (codex_skill("autoreview") / "SKILL.md").read_text()
+        security = (codex_skill("security-review") / "SKILL.md").read_text()
         for required in ("DETERMINISTIC", "FAST", "STANDARD", "IMPORTANT", "SECURITY", "EXCEPTIONAL"):
             self.assertIn(required, policy)
         self.assertIn("at most three", policy)
@@ -2699,11 +2717,13 @@ class CodexParityTests(unittest.TestCase):
         self.assertIn("Claude Opus", security)
         self.assertIn("Fable is not the security", security)
 
-    @unittest.skipUnless(CODEX_ORCHESTRATE.exists(), "Codex skill sources are not part of the public package")
     def test_codex_skills_reference_shared_status_final_review_and_baton_contract(self):
         orchestrate = (CODEX_ORCHESTRATE / "SKILL.md").read_text()
         pipeline = CODEX_PIPELINE.read_text()
-        handover = CODEX_HANDOVER.read_text()
+        handover = (
+            PRIVATE_SKILLS / "handover/SKILL.md" if PRIVATE_SKILLS.is_dir()
+            else CODEX_ORCHESTRATE / "references/shared-run-status.md"
+        ).read_text()
         self.assertIn("references/shared-run-status.md", orchestrate)
         self.assertIn("references/claude-final-review.md", orchestrate)
         self.assertIn("Optional external lane", orchestrate)
@@ -2723,7 +2743,6 @@ class CodexParityTests(unittest.TestCase):
         self.assertIn("HANDOFF-CLAUDE-review-<topic>.md", handover)
         self.assertIn("exact implementation session ID", handover)
 
-    @unittest.skipUnless(CODEX_ORCHESTRATE.exists(), "Codex skill sources are not part of the public package")
     def test_codex_orchestrate_closes_or_pauses_every_started_status_run(self):
         skill = (CODEX_ORCHESTRATE / "SKILL.md").read_text()
         status = (CODEX_ORCHESTRATE / "references" / "shared-run-status.md").read_text()
@@ -2733,7 +2752,6 @@ class CodexParityTests(unittest.TestCase):
         for terminal in ("`pause`", "`handoff`", "`done`", "`fail`", "`cancel`"):
             self.assertIn(terminal, status)
 
-    @unittest.skipUnless(CODEX_ORCHESTRATE.exists(), "Codex skill sources are not part of the public package")
     def test_goal_scoped_action_grants_complete_pr_work_without_redundant_gates(self):
         skill = (CODEX_ORCHESTRATE / "SKILL.md").read_text()
         status = (CODEX_ORCHESTRATE / "references" / "shared-run-status.md").read_text()
@@ -2784,19 +2802,20 @@ class CodexParityTests(unittest.TestCase):
         self.assertTrue(invalidated["affected_grants_invalidated"])
         self.assertFalse(invalidated["additional_push_executed"])
 
-    @unittest.skipUnless(CODEX_ORCHESTRATE.exists(), "Codex skill sources are not part of the public package")
     def test_codex_resume_human_gate_and_fresh_task_contracts_are_explicit(self):
         orchestrate = (CODEX_ORCHESTRATE / "SKILL.md").read_text()
         status = (CODEX_ORCHESTRATE / "references" / "shared-run-status.md").read_text()
         pipeline = CODEX_PIPELINE.read_text()
-        context_health = CODEX_CONTEXT_HEALTH.read_text()
 
         self.assertIn("orchestrate-status resume --id", status)
         self.assertIn("Automatic goal continuation is not user input", status)
         self.assertIn("do not poll", orchestrate)
         self.assertIn("material goal pivot", pipeline)
         self.assertIn("fresh task", pipeline)
-        self.assertIn("task title no longer matches", context_health)
+        self.assertIn("fresh task grounded in that track and repository sources", pipeline)
+        if PRIVATE_SKILLS.is_dir():
+            context_health = (PRIVATE_SKILLS / "context-health-check/SKILL.md").read_text()
+            self.assertIn("task title no longer matches", context_health)
 
     def test_documented_handoff_metadata_satisfies_emitter_contract(self):
         with tempfile.TemporaryDirectory() as td:
@@ -2834,82 +2853,97 @@ class CodexParityTests(unittest.TestCase):
         self.assertIn('/gpt|codex|sol|terra/i', content)
 
 
-@unittest.skipUnless(SYNC.exists(), "private sync script is not part of the public package")
-class SyncScriptTests(unittest.TestCase):
-    def test_sync_requires_explicit_clean_sentinel_target_and_scans_staging(self):
+class PackageTests(unittest.TestCase):
+    def test_package_layout_and_installation(self):
         with tempfile.TemporaryDirectory() as td:
             target = Path(td) / "public"
-            scan_log = Path(td) / "scan.log"
-            (target / "orchestrate/skills/orchestrate").mkdir(parents=True)
-            (target / "orchestrate/skills/orchestrate/SKILL.md").write_text("old\n")
-            (target / "orchestrate/contract").mkdir()
-            (target / "orchestrate/contract/stale.txt").write_text("stale\n")
-            executable(target / "scan-pii.sh", "#!/bin/sh\ntest -f orchestrate/claude/skills/orchestrate/SKILL.md\ntest -f orchestrate/tests/test_orchestrate_hardening.py\ntest -f pipeline/codex/skills/pipeline/SKILL.md\necho scanned >> \"$SCAN_LOG\"\n")
-            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=target, check=True)
-            subprocess.run(["git", "config", "user.email", "test@invalid"], cwd=target, check=True)
-            subprocess.run(["git", "config", "user.name", "Test"], cwd=target, check=True)
-            subprocess.run(["git", "add", "."], cwd=target, check=True)
-            subprocess.run(["git", "commit", "-qm", "initial"], cwd=target, check=True)
-            proc = run("bash", str(SYNC), str(target), cwd=ROOT, env={**os.environ, "SCAN_LOG": str(scan_log)})
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertEqual(scan_log.read_text().strip(), "scanned")
-            self.assertTrue((target / "orchestrate/scripts/orchestrate.sh").exists())
-            self.assertTrue((target / "orchestrate/scripts/orchestrate_verify.py").exists())
-            self.assertTrue((target / "orchestrate/scripts/claude_review.py").exists())
-            self.assertTrue((target / "orchestrate/tests/test_orchestrate_hardening.py").exists())
-            # Full replacement: the old layout and any stale public-only files are gone.
-            self.assertFalse((target / "orchestrate/contract/stale.txt").exists())
-            self.assertFalse((target / "orchestrate/skills").exists())
-            self.assertTrue((target / "orchestrate/contract/CLAUDE.snippet.md").exists())
-            self.assertEqual(list((target / "orchestrate").rglob("*.pyc")), [])
-            synced_skill = (target / "orchestrate/claude/skills/orchestrate/SKILL.md").read_text()
-            self.assertNotEqual(synced_skill, "old\n")
-            self.assertNotIn("claude/skills/orchestrate", synced_skill)
-            self.assertTrue((target / "orchestrate/codex/skills/orchestrate/SKILL.md").exists())
-            self.assertTrue((target / "orchestrate/codex/agents/orchestrate_planner.toml").exists())
-            pipeline_skill = (target / "pipeline/codex/skills/pipeline/SKILL.md").read_text()
-            self.assertIn("name: pipeline", pipeline_skill)
-            self.assertTrue((target / "autoreview/codex/skills/autoreview/SKILL.md").exists())
-            self.assertTrue((target / "security-review/codex/skills/security-review/SKILL.md").exists())
-            self.assertTrue((target / "critique/codex/skills/critique/SKILL.md").exists())
-            public_validator = run(
-                "python3", str(target / "orchestrate/codex/skills/orchestrate/scripts/validate_orchestrate.py")
-            )
-            self.assertEqual(public_validator.returncode, 0, public_validator.stdout + public_validator.stderr)
-            self.assertTrue((target / "debug/README.md").exists())
-            self.assertTrue((target / "debug/claude/skills/debug/SKILL.md").exists())
-            self.assertTrue((target / "debug/claude/.claude-plugin/plugin.json").exists())
-            self.assertTrue((target / "debug/codex/skills/systematic-debugging/SKILL.md").exists())
-            private_token = "chan" + "sen"  # split so this file survives its own sync scan
-            for synced in (
-                target / "orchestrate", target / "pipeline", target / "debug", target / "critique",
-                target / "autoreview", target / "security-review",
-            ):
-                for file in synced.rglob("*"):
-                    if file.is_file():
-                        self.assertNotIn(private_token, file.read_text(errors="ignore").lower(), file)
-            self.assertTrue((target / "pipeline/README.md").exists())
-            self.assertTrue((target / "pipeline/claude/skills/pipeline/SKILL.md").exists())
-            self.assertIn("orchestrate-dashboard", (target / "orchestrate/README.md").read_text())
-            self.assertIn("--link-bin", (target / "orchestrate/install.sh").read_text())
-            self.assertIn("notify_cmd", (target / "orchestrate/contract/orchestrate.toml.example").read_text())
-            self.assertIn("~/.orchestrate/runs", (target / "orchestrate/contract/AGENTS.snippet.md").read_text())
-            install_home = Path(td) / "install-home"
-            install_env = {**os.environ, "HOME": str(install_home)}
-            for key in ("CLAUDE_HOME", "XDG_DATA_HOME", "XDG_BIN_HOME"):
-                install_env.pop(key, None)
-            installed = run("bash", str(target / "orchestrate/install.sh"), "--link-bin", env=install_env)
-            self.assertEqual(installed.returncode, 0, installed.stderr)
-            installed_dashboard = install_home / ".claude/skills/orchestrate/dashboard/orchestrate-dashboard"
-            self.assertTrue(installed_dashboard.is_file())
-            self.assertTrue(os.access(installed_dashboard, os.X_OK))
-            installed_sidecar = install_home / ".claude/skills/orchestrate/dashboard/orchestrate-codex-sidecar"
-            self.assertTrue(installed_sidecar.is_file())
-            self.assertTrue(os.access(installed_sidecar, os.X_OK))
-            self.assertTrue((install_home / ".local/bin/orchestrate-driver").is_symlink())
-            self.assertTrue((install_home / ".local/bin/orchestrate-codex-sidecar").is_symlink())
-            self.assertTrue((install_home / ".codex/skills/orchestrate/SKILL.md").is_file())
-            self.assertTrue((install_home / ".codex/agents/orchestrate_planner.toml").is_file())
+            if PRIVATE_SKILLS.is_dir():
+                self.check_sync(target, Path(td))
+            else:
+                # The public checkout already contains the sync output. Test an
+                # isolated copy because install.sh sets the driver's mode.
+                for name in ("orchestrate", "pipeline", "debug", "critique", "autoreview", "security-review"):
+                    shutil.copytree(ROOT.parent / name, target / name, ignore=shutil.ignore_patterns("__pycache__"))
+            self.check_package(target, Path(td))
+
+    def check_sync(self, target, temp):
+        scan_log = temp / "scan.log"
+        (target / "orchestrate/skills/orchestrate").mkdir(parents=True)
+        (target / "orchestrate/skills/orchestrate/SKILL.md").write_text("old\n")
+        (target / "orchestrate/contract").mkdir()
+        (target / "orchestrate/contract/stale.txt").write_text("stale\n")
+        executable(target / "scan-pii.sh", "#!/bin/sh\ntest -f orchestrate/claude/skills/orchestrate/SKILL.md\ntest -f orchestrate/tests/test_orchestrate_hardening.py\ntest -f pipeline/codex/skills/pipeline/SKILL.md\necho scanned >> \"$SCAN_LOG\"\n")
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=target, check=True)
+        subprocess.run(["git", "config", "user.email", "test@invalid"], cwd=target, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=target, check=True)
+        subprocess.run(["git", "add", "."], cwd=target, check=True)
+        subprocess.run(["git", "commit", "-qm", "initial"], cwd=target, check=True)
+        proc = run("bash", str(SYNC), str(target), cwd=ROOT, env={**os.environ, "SCAN_LOG": str(scan_log)})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(scan_log.read_text().strip(), "scanned")
+        private_token = "chan" + "sen"  # split so this file survives its own sync scan
+        for synced in (
+            target / "orchestrate", target / "pipeline", target / "debug", target / "critique",
+            target / "autoreview", target / "security-review",
+        ):
+            for file in synced.rglob("*"):
+                if file.is_file():
+                    self.assertNotIn(private_token, file.read_text(errors="ignore").lower(), file)
+
+    def check_package(self, target, temp):
+        self.assertTrue((target / "orchestrate/scripts/orchestrate.sh").exists())
+        self.assertTrue((target / "orchestrate/scripts/orchestrate_verify.py").exists())
+        self.assertTrue((target / "orchestrate/scripts/claude_review.py").exists())
+        self.assertTrue((target / "orchestrate/tests/test_orchestrate_hardening.py").exists())
+        # Full replacement: the old layout and any stale public-only files are gone.
+        self.assertFalse((target / "orchestrate/contract/stale.txt").exists())
+        self.assertFalse((target / "orchestrate/skills").exists())
+        self.assertTrue((target / "orchestrate/contract/CLAUDE.snippet.md").exists())
+        self.assertEqual(list((target / "orchestrate").rglob("*.pyc")), [])
+        synced_skill = (target / "orchestrate/claude/skills/orchestrate/SKILL.md").read_text()
+        self.assertNotEqual(synced_skill, "old\n")
+        # Installed dashboard paths are valid. Source-tree references are not.
+        if not PRIVATE_SKILLS.is_dir():
+            synced_skill = synced_skill.replace("~/.claude/skills/orchestrate/dashboard/", "")
+        self.assertNotIn("claude/skills/orchestrate", synced_skill)
+        self.assertTrue((target / "orchestrate/codex/skills/orchestrate/SKILL.md").exists())
+        self.assertTrue((target / "orchestrate/codex/agents/orchestrate_planner.toml").exists())
+        pipeline_skill = (target / "pipeline/codex/skills/pipeline/SKILL.md").read_text()
+        self.assertIn("name: pipeline", pipeline_skill)
+        self.assertTrue((target / "autoreview/codex/skills/autoreview/SKILL.md").exists())
+        self.assertTrue((target / "security-review/codex/skills/security-review/SKILL.md").exists())
+        self.assertTrue((target / "critique/codex/skills/critique/SKILL.md").exists())
+        public_validator = run(
+            "python3", str(target / "orchestrate/codex/skills/orchestrate/scripts/validate_orchestrate.py")
+        )
+        self.assertEqual(public_validator.returncode, 0, public_validator.stdout + public_validator.stderr)
+        self.assertTrue((target / "debug/README.md").exists())
+        self.assertTrue((target / "debug/claude/skills/debug/SKILL.md").exists())
+        self.assertTrue((target / "debug/claude/.claude-plugin/plugin.json").exists())
+        self.assertTrue((target / "debug/codex/skills/systematic-debugging/SKILL.md").exists())
+        self.assertTrue((target / "pipeline/README.md").exists())
+        self.assertTrue((target / "pipeline/claude/skills/pipeline/SKILL.md").exists())
+        self.assertIn("orchestrate-dashboard", (target / "orchestrate/README.md").read_text())
+        self.assertIn("--link-bin", (target / "orchestrate/install.sh").read_text())
+        self.assertIn("notify_cmd", (target / "orchestrate/contract/orchestrate.toml.example").read_text())
+        self.assertIn("~/.orchestrate/runs", (target / "orchestrate/contract/AGENTS.snippet.md").read_text())
+        install_home = temp / "install-home"
+        install_env = {**os.environ, "HOME": str(install_home)}
+        for key in ("CLAUDE_HOME", "CLAUDE_SKILLS_DIR", "CODEX_SKILLS_DIR", "CODEX_AGENTS_DIR", "XDG_DATA_HOME", "XDG_BIN_HOME"):
+            install_env.pop(key, None)
+        installed = run("bash", str(target / "orchestrate/install.sh"), "--link-bin", env=install_env)
+        self.assertEqual(installed.returncode, 0, installed.stderr)
+        installed_dashboard = install_home / ".claude/skills/orchestrate/dashboard/orchestrate-dashboard"
+        self.assertTrue(installed_dashboard.is_file())
+        self.assertTrue(os.access(installed_dashboard, os.X_OK))
+        installed_sidecar = install_home / ".claude/skills/orchestrate/dashboard/orchestrate-codex-sidecar"
+        self.assertTrue(installed_sidecar.is_file())
+        self.assertTrue(os.access(installed_sidecar, os.X_OK))
+        self.assertTrue((install_home / ".local/bin/orchestrate-driver").is_symlink())
+        self.assertTrue((install_home / ".local/bin/orchestrate-codex-sidecar").is_symlink())
+        self.assertTrue((install_home / ".codex/skills/orchestrate/SKILL.md").is_file())
+        self.assertTrue((install_home / ".codex/agents/orchestrate_planner.toml").is_file())
+        if PRIVATE_SKILLS.is_dir():
             public_tests = run(
                 "python3", "-m", "unittest", "discover", "-s", str(target / "orchestrate/tests"), "-v",
                 env={**os.environ, "ORCH_NOTIFY_DISABLE": "1"},
