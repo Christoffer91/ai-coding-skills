@@ -19,7 +19,7 @@ driver at each step. No dependencies (Python 3 stdlib).
   orchestrate-status wait   --id ID [--timeout 0] [--interval 3]   # blocks until answered; prints choice; clears gate
   orchestrate-status done   --id ID [--status done|failed]
   orchestrate-status pause  --id ID
-  orchestrate-status resume --id ID --reason TEXT
+  orchestrate-status resume --id ID --reason TEXT [--pid PID]
   orchestrate-status cancel --id ID [--reason TEXT]
   orchestrate-status checkpoint --id ID (--name NAME [--continuation ACTION] | --clear)
   orchestrate-status resume-command --id ID (--command COMMAND | --clear)
@@ -329,6 +329,7 @@ def main():
     p = sub.add_parser("fail"); common(p)
     p = sub.add_parser("pause"); common(p)
     p = sub.add_parser("resume"); common(p); p.add_argument("--reason", required=True)
+    p.add_argument("--pid", type=int, default=None)
     p = sub.add_parser("cancel"); common(p); p.add_argument("--reason", default="rejected")
     p = sub.add_parser("checkpoint"); common(p)
     p.add_argument("--name", default=None); p.add_argument("--continuation", default=None)
@@ -553,7 +554,7 @@ def main():
                 f"orchestrate-status: only paused or handoff runs can resume; current status is {previous!r}"
             )
         r["status"] = "running"
-        r["pid"] = None
+        r["pid"] = a.pid
         r["worker"] = None
         r["gate"] = None
         r["resumeReason"] = a.reason

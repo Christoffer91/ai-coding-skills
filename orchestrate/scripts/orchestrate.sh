@@ -240,6 +240,61 @@ print_step_command() { # <role> <sandbox> <effort>
   fi
 }
 
+# Bind the PR operation to the same repository as both Git transports.
+delivery_repository() {
+  (
+    git remote get-url --all origin &&
+    git remote get-url --push --all origin &&
+    gh repo view --json url --jq .url
+  ) 2>/dev/null | "$VERIFY_PYTHON" -I -c '
+import os
+import re
+import sys
+
+urls = sys.stdin.read().splitlines()
+if len(urls) != 3 or not all(urls):
+    raise SystemExit(1)
+fetch_url, push_url, gh_url = urls
+# Local bare fixtures report their absolute path as the selected repository.
+if fetch_url == push_url == gh_url and os.path.isabs(fetch_url):
+    raise SystemExit(0)
+
+pattern = re.compile(
+    r"(?:(?P<https>https)://(?:[^/@\s]+@)?|(?P<ssh>ssh)://git@|(?P<scp>git@))"
+    r"(?P<host>[A-Za-z0-9][A-Za-z0-9.-]+)(?(https)(?::443)?)(?(ssh)(?::22)?)(?(scp):|/)"
+    r"(?P<owner>[A-Za-z0-9-]+)/(?P<repo>[A-Za-z0-9_.-]+)/?"
+)
+
+
+def repository(url):
+    match = pattern.fullmatch(url)
+    if not match:
+        raise SystemExit(1)
+    repo = match["repo"].lower()
+    if repo.endswith(".git"):
+        repo = repo[:-4]
+    if repo in ("", ".", ".."):
+        raise SystemExit(1)
+    return "/".join((match["host"].lower(), match["owner"].lower(), repo))
+
+
+origin = repository(fetch_url)
+if fetch_url != push_url and (not origin.startswith("github.com/") or origin != repository(push_url)):
+    raise SystemExit(1)
+if origin != repository(gh_url):
+    raise SystemExit(1)
+print(origin)
+'
+}
+
+github_pr() {
+  if [[ -n "$DELIVERY_REPO" ]]; then
+    gh pr "$@" --repo "$DELIVERY_REPO"
+  else
+    gh pr "$@"
+  fi
+}
+
 if [[ "$DRY" == "1" ]]; then
   BASE="$(local_base)"
   echo "== orchestrate dry-run: $TOPIC =="
@@ -257,7 +312,9 @@ if [[ "$DRY" == "1" ]]; then
       die "invalid verify configuration: $VERIFY_CONFIG"
     echo "+ verify $verify_name (${VERIFY_TIMEOUT}s): $verify_display"
   done <<< "$VERIFY_NAMES"
-  echo "+ git push -u origin '$BRANCH'"
+  echo "+ confirm GitHub selects the origin repository and any open PR targets '$BASE'"
+  echo "+ check current 'origin/$BASE' is included in the verified branch"
+  echo "+ git push -u origin 'refs/heads/$BRANCH:refs/heads/$BRANCH'"
   echo "+ gh pr create --base '$BASE' --head '$BRANCH' --fill"
   exit 0
 fi
@@ -270,6 +327,7 @@ git fetch origin -q 2>/dev/null || true
 BASE="$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null | sed 's@^origin/@@' || true)"
 [[ -n "$BASE" ]] || BASE="$(gh repo view --json defaultBranchRef -q .defaultBranchRef.name 2>/dev/null || true)"
 [[ -n "$BASE" ]] || BASE="main"
+[[ "$BRANCH" != "$BASE" ]] || die "task branch must differ from the PR target: $BASE"
 
 is_linked_worktree() {
   local git_dir common_dir
@@ -306,18 +364,25 @@ PY
 import json, sys
 try:
     with open(sys.argv[1]) as fh:
-        print((json.load(fh).get("checkpoint") or {}).get("name", ""))
+        checkpoint = json.load(fh).get("checkpoint") or {}
+        print(checkpoint.get("name", "") if checkpoint.get("continuation") == "push_pr" else "")
 except Exception:
     print("")
 PY
   )"
+  case "$existing_status" in
+    running|review|await)
+      if [[ "$existing_pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$existing_pid" 2>/dev/null; then
+        die "run '$RUN_ID' already live"
+      fi ;;
+  esac
   if [[ "$RESUME" != "1" && ( "$existing_checkpoint" == "awaiting_approval" || "$existing_checkpoint" == "approval_granted" ) ]]; then
-    die "run '$RUN_ID' has a pending push/PR continuation — use --resume from its recorded cwd"
-  fi
-  if [[ "$RESUME" != "1" && ( "$existing_status" == "running" || "$existing_status" == "review" ) ]]; then
-    if [[ "$existing_pid" =~ ^[0-9]+$ ]] && kill -0 "$existing_pid" 2>/dev/null; then
-      die "run '$RUN_ID' already live — finish or kill it first"
-    fi
+    case "$existing_status" in
+      running|await|paused)
+        die "run '$RUN_ID' has a pending push/PR continuation — use --resume from its recorded cwd" ;;
+      *)
+        die "run '$RUN_ID' has a non-resumable push/PR checkpoint — use a new run ID for new work" ;;
+    esac
   fi
 fi
 
@@ -325,6 +390,10 @@ if [[ "$RESUME" == "1" ]]; then
   [[ -f "$RUN_FILE" ]] || die "no run record found for '$RUN_ID'"
   [[ "$existing_checkpoint" == "awaiting_approval" || "$existing_checkpoint" == "approval_granted" ]] || \
     die "run '$RUN_ID' has no resumable push/PR checkpoint"
+  case "$existing_status:$existing_checkpoint" in
+    await:awaiting_approval|running:awaiting_approval|running:approval_granted|paused:approval_granted) ;;
+    *) die "run '$RUN_ID' cannot resume delivery from status '$existing_status'" ;;
+  esac
   persisted_token_env=()
   while IFS= read -r persisted; do
     persisted_token_env+=("$persisted")
@@ -419,6 +488,15 @@ else
 fi
 
 emit() { [[ -n "${STATUS_BIN:-}" ]] && python3 "$STATUS_BIN" "$@" >/dev/null 2>&1 || true; }
+emit_required() { [[ -n "${STATUS_BIN:-}" ]] && python3 "$STATUS_BIN" "$@" >/dev/null; }
+
+emit_delivery_status() {
+  if [[ "$APPROVED_DELIVERY" == "1" ]]; then
+    emit_required "$@" || die "could not record approval-backed delivery status ($1)"
+  else
+    emit "$@"
+  fi
+}
 proc_start() { ps -o lstart= -p "$1" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'; }
 proc_pgid() { ps -o pgid= -p "$1" 2>/dev/null | tr -d '[:space:]'; }
 
@@ -443,23 +521,28 @@ START_ARGS+=(--env "ORCH_SANDBOX=$SANDBOX"
   --env "ORCH_RUN_ID=$RUN_ID"
   --env "ORCH_REPO_NAME=$REPO_NAME"
   --env "ORCH_BATON_ROOT=$BATON_ROOT")
-if [[ "$RESUME" == "1" ]]; then
-  emit heartbeat --id "$RUN_ID" --pid "$$"
-else
-  emit "${START_ARGS[@]}"
-fi
+[[ "$RESUME" == "1" ]] || emit "${START_ARGS[@]}"
 emit metric --id "$RUN_ID" --key "tokens.profile" --value "$ORCH_PROFILE"
 emit metric --id "$RUN_ID" --key "tokens.policy" --value "$TOKEN_POLICY"
 emit metric --id "$RUN_ID" --key "tokens.nextSpawnLimit" --value "$TOKEN_NEXT_SPAWN_LIMIT"
 
-FAIL_TRAP_ARMED=1
+APPROVED_DELIVERY=0
+PUBLISHING=0
+FAIL_TRAP_ARMED=0
+[[ "$RESUME" == "1" ]] || FAIL_TRAP_ARMED=1
 CURRENT_STEP=1
 on_exit() {
   local rc=$?
   trap - EXIT
   if [[ "$rc" -ne 0 && "${FAIL_TRAP_ARMED:-0}" == "1" ]]; then
-    emit step --id "$RUN_ID" --n "${CURRENT_STEP:-1}" --state fail --note "driver aborted"
-    emit fail --id "$RUN_ID"
+    if [[ "$APPROVED_DELIVERY" == "1" && "$PUBLISHING" == "0" ]] && \
+        emit_required pause --id "$RUN_ID"; then
+      printf 'orchestrate: approved delivery paused. Resolve the blocker and resume from this cwd with: %q --resume %q %q\n' \
+        "$SELF" "$TOPIC" "$PLAN" >&2
+    else
+      emit step --id "$RUN_ID" --n "${CURRENT_STEP:-1}" --state fail --note "driver aborted"
+      emit fail --id "$RUN_ID"
+    fi
   fi
   exit "$rc"
 }
@@ -1048,10 +1131,35 @@ PY
     exit 3
   fi
   [[ "$choice" == "Approve and continue" ]] || die "unexpected approval choice: $choice"
-  python3 "$STATUS_BIN" checkpoint --id "$RUN_ID" --name approval_granted \
-    --continuation push_pr >/dev/null || die "could not persist approved continuation"
+  if [[ "$existing_status" == "paused" ]]; then
+    emit_required resume --id "$RUN_ID" --reason "approved delivery after local recovery" --pid "$$" || \
+      die "could not reactivate approved delivery"
+  else
+    emit_required heartbeat --id "$RUN_ID" --pid "$$" || die "approval does not have an active run"
+  fi
+  FAIL_TRAP_ARMED=1
+  if [[ "$existing_checkpoint" != "approval_granted" ]]; then
+    emit_required checkpoint --id "$RUN_ID" --name approval_granted --continuation push_pr || \
+      die "could not persist approved continuation"
+  fi
+  APPROVED_DELIVERY=1
 fi
 
+require_no_repair_approval() {
+  local output="$1" request
+  [[ -f "$output" ]] || return 0
+  request="$(sed -n 's/^⛔ APPROVAL-REQUEST:[[:space:]]*//p' "$output" | head -1)"
+  [[ -n "$request" ]] || return 0
+  if [[ "$APPROVED_DELIVERY" == "1" ]]; then
+    APPROVED_DELIVERY=0
+    emit_required checkpoint --id "$RUN_ID" --clear || die "could not clear the superseded delivery approval"
+  fi
+  die "verification repair requires approval before continuing: ${request:0:500}"
+}
+
+CURRENT_STEP=3
+VOUT="$ARTIFACT_DIR/verify-repair.md"
+[[ "$RESUME" != "1" ]] || require_no_repair_approval "$VOUT"
 echo "-- [3/4] independent verify gate"
 if run_verification; then
   :
@@ -1061,15 +1169,15 @@ else
   echo "   $VERIFY_FAILED_NAME verification failed; resuming Codex once (log: $VERIFY_FAILED_LOG)" >&2
   emit step --id "$RUN_ID" --n 3 --state active --note "verify failed: $VERIFY_FAILED_NAME; one repair attempt"
   VPROMPT="$(mktemp -t orch-vprompt-XXXX).md"
-  VOUT="$ARTIFACT_DIR/verify-repair.md"
   {
     printf 'Independent verification failed for this command:\n  %s\n\n' "$VERIFY_FAILED_DISPLAY"
     printf 'Fix the underlying code or configuration only. Do not run the verification command yourself; the driver is the sole verifier and will rerun all configured commands. Do not stage, commit, push, or open a PR. For any gated action, stop and emit "⛔ APPROVAL-REQUEST: <action> — <why>". Last output follows:\n\n'
     tail -80 "$VERIFY_FAILED_LOG"
   } > "$VPROMPT"
-  codex_resume_fix "$IMPL_SESSION_ID" "$VPROMPT" "$VOUT" || die "verification repair session failed"
-  REPAIR_APPROVAL="$(sed -n 's/^⛔ APPROVAL-REQUEST:[[:space:]]*//p' "$VOUT" | head -1)"
-  [[ -z "$REPAIR_APPROVAL" ]] || die "verification repair requires approval before continuing: ${REPAIR_APPROVAL:0:500}"
+  repair_rc=0
+  codex_resume_fix "$IMPL_SESSION_ID" "$VPROMPT" "$VOUT" || repair_rc=$?
+  require_no_repair_approval "$VOUT"
+  [[ "$repair_rc" -eq 0 ]] || die "verification repair session failed"
   if run_verification; then
     :
   else
@@ -1105,22 +1213,45 @@ if [[ "$DEDICATED_WORKTREE" == "1" ]]; then
 else
   [[ "$AHEAD" -ge 1 ]] || die "Codex committed nothing on $BRANCH (see $IMPL) — aborting."
 fi
-TEST_DELTA="$("$VERIFY_PYTHON" "$VERIFY_HELPER" classify --repo "$(pwd -P)" --base-ref "origin/$BASE")" || \
+VERIFIED_HEAD="$(git rev-parse --verify 'HEAD^{commit}')" || die "could not resolve the verified commit"
+TARGET_REF="refs/heads/$BASE"
+TARGET_TRACKING_REF="refs/remotes/origin/$BASE"
+git check-ref-format "$TARGET_REF" || die "invalid PR target branch: $BASE"
+DELIVERY_REPO="$(delivery_repository)" || \
+  die "origin fetch, origin push, and GitHub PRs must use one repository; check origin and the current GitHub repository selection"
+EXISTING_PR_BASE="$(github_pr list --state open --head "$BRANCH" --json baseRefName,isCrossRepository \
+  --jq '.[] | select(.isCrossRepository | not) | .baseRefName')" || \
+  die "could not check the target of an existing PR; push/PR skipped"
+[[ -z "$EXISTING_PR_BASE" || "$EXISTING_PR_BASE" == "$BASE" ]] || \
+  die "existing PR on $BRANCH does not target $BASE; push/PR skipped"
+GIT_TERMINAL_PROMPT=0 git fetch --quiet --no-tags origin "$TARGET_REF:$TARGET_TRACKING_REF" || \
+  die "could not refresh origin/$BASE; push/PR skipped"
+CURRENT_TARGET="$(git rev-parse --verify "$TARGET_TRACKING_REF^{commit}")" || \
+  die "could not resolve current origin/$BASE; push/PR skipped"
+git --no-replace-objects merge-base --is-ancestor "$CURRENT_TARGET" "$VERIFIED_HEAD" || \
+  die "verified commit does not include current origin/$BASE; reconcile locally and rerun verification before publishing"
+TEST_DELTA="$("$VERIFY_PYTHON" "$VERIFY_HELPER" classify --repo "$(pwd -P)" --base-ref "$CURRENT_TARGET")" || \
   die "could not classify test delta against origin/$BASE"
 emit metric --id "$RUN_ID" --key testDelta --value "$TEST_DELTA"
 TEST_DELTA_WARNING=""
 if [[ "$TEST_DELTA" == "src-only" ]]; then
   TEST_DELTA_WARNING="- ⚠ diff changes source but no tests — scrutinize coverage"
 fi
-git push -u origin "$BRANCH" || die "git push failed"
-gh pr view "$BRANCH" >/dev/null 2>&1 || \
-  gh pr create --base "$BASE" --head "$BRANCH" --fill >/dev/null || \
-    { sleep 5; gh pr create --base "$BASE" --head "$BRANCH" --fill >/dev/null; } || die "gh pr create failed"  # retry once: transient TLS/API blips
-PR_NUM="$(gh pr view "$BRANCH" --json number -q .number)"
-PR_URL="$(gh pr view "$BRANCH" --json url -q .url)"
-emit pr --id "$RUN_ID" --number "$PR_NUM" --url "$PR_URL"
-emit step --id "$RUN_ID" --n 4 --state done
-emit step --id "$RUN_ID" --n 5 --state active
+PUSH_REF="refs/heads/$BRANCH"
+[[ "$(git symbolic-ref --quiet HEAD)" == "$PUSH_REF" && \
+   "$(git rev-parse --verify "$PUSH_REF^{commit}")" == "$VERIFIED_HEAD" ]] || \
+  die "verified branch or commit changed before push"
+emit_delivery_status step --id "$RUN_ID" --n 4 --state active
+PUBLISHING=1
+git push -u origin "$PUSH_REF:$PUSH_REF" || die "git push failed"
+github_pr view "$BRANCH" >/dev/null 2>&1 || \
+  github_pr create --base "$BASE" --head "$BRANCH" --fill >/dev/null || \
+    { sleep 5; github_pr create --base "$BASE" --head "$BRANCH" --fill >/dev/null; } || die "gh pr create failed"  # retry once: transient TLS/API blips
+PR_NUM="$(github_pr view "$BRANCH" --json number -q .number)"
+PR_URL="$(github_pr view "$BRANCH" --json url -q .url)"
+emit_delivery_status pr --id "$RUN_ID" --number "$PR_NUM" --url "$PR_URL"
+emit_delivery_status step --id "$RUN_ID" --n 4 --state done
+emit_delivery_status step --id "$RUN_ID" --n 5 --state active
 
 BATON="$BATON_ROOT/HANDOFF-CLAUDE-review-${TOPIC}.md"
 cat > "$BATON" <<EOF
@@ -1130,7 +1261,7 @@ cat > "$BATON" <<EOF
 - Review PR #${PR_NUM} (${PR_URL}) on branch ${BRANCH} (base ${BASE}). Lens: correctness, taste, security, contract.
 
 ## Read First
-- \`gh pr diff ${PR_NUM}\`
+- \`gh pr diff ${PR_URL}\`
 - Codex critique: ${CRIT}
 - Codex implementation notes: ${IMPL}
 - Codex implementation session: ${IMPL_SESSION_ID}
@@ -1144,7 +1275,7 @@ $([[ "$DEDICATED_WORKTREE" == "1" ]] && echo "- Worktree with the changes: $(pwd
 EOF
 
 REVIEW_COMMAND="/orchestrate review ${TOPIC}"
-emit handoff --id "$RUN_ID" --baton "$BATON" --review-command "$REVIEW_COMMAND" --max-iterations 3
+emit_delivery_status handoff --id "$RUN_ID" --baton "$BATON" --review-command "$REVIEW_COMMAND" --max-iterations 3
 FAIL_TRAP_ARMED=0
 echo
 echo "== Codex leg done. PR #${PR_NUM} ready for Claude review."

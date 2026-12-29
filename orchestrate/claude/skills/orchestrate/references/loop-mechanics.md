@@ -24,7 +24,9 @@ Verified against Codex CLI `0.142.5` (ChatGPT-OAuth login; config defaults `mode
 - **Supervised (`--supervised`):** pause after each step (plan-approval, execute, PR-review, edits, deploy) and show the captured output before continuing.
 
 ## Runaway & cost rails
-- **Iteration cap** on step 5↔6 (`max_iter`, default 3) — after the cap, stop and escalate with the outstanding findings rather than thrashing.
+- **Iteration cap** on step 5↔6 (handoff `maxIterations`, default 3, subject to a stricter repo
+  limit) — stop and escalate with the outstanding findings when the cap is reached. Batch known
+  fixes into one push per round after refreshing the target, reconciling, and verifying locally.
 - **Checkpoint every step** to `.ai/` memctl (`orchestrate.<topic>` = step/branch/pr/iter). Codex runs on the ChatGPT plan's limits — a killed run must **resume**, not restart from zero.
 - **Branch-per-task + PR always** — no direct `main` writes; blast radius stays in the PR.
 - **`--dry-run`** prints the command plan without executing — use it to sanity-check the loop on a new repo before letting it run.

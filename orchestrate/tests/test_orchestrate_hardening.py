@@ -1612,10 +1612,27 @@ runpy.run_path({str(STATUS)!r}, run_name="__main__")
 """)
         (root / "PLAN-t.md").write_text("# plan\n")
         (root / "auth").write_text("exit 0\n")
-        (root / "repo").write_text('test "$FAKE_GH_PR" = 1 && echo main\nexit 0\n')
-        (root / "pr").write_text("""case "$*" in
+        (root / "repo").write_text("""case "$*" in
+  *"--json url"*)
+    if test -n "$FAKE_GH_REPO_URL"; then
+      printf '%s\\n' "$FAKE_GH_REPO_URL"
+    elif test -n "$GH_REPO"; then
+      printf 'https://github.com/%s\\n' "$GH_REPO"
+    else
+      git remote get-url origin
+    fi ;;
+  *) test "$FAKE_GH_PR" = 1 && echo main ;;
+esac
+exit 0
+""")
+        (root / "pr").write_text("""printf '%s\\n' "$*" >> "$HOME/gh-pr-argv"
+case "$*" in
+  "list --state open --head "*)
+    test -z "$FAKE_GH_PR_BASE" || printf '%s\\n' "$FAKE_GH_PR_BASE" ;;
   *"--json number"*) echo 42 ;;
   *"--json url"*) echo https://example.test/pr/42 ;;
+  "create "*) touch "$HOME/gh-pr-created" ;;
+  "view "*) if test "$FAKE_GH_CREATE" = 1 && test ! -f "$HOME/gh-pr-created"; then exit 1; fi ;;
 esac
 exit 0
 """)
@@ -1661,6 +1678,9 @@ elif test "$FAKE_CODEX_MODE" = approval-worktree && test "$n" = 2; then
     printf '%s\n%s\n' '⛔ APPROVAL-REQUEST: push changes — publish the reviewed branch' 'orchestrate: approval fixture' > "$out"
   fi
   echo "session id: bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+elif test "$FAKE_CODEX_MODE" = approval-worktree && test "$FAKE_REPAIR_APPROVAL" = 1 && test "$n" = 3; then
+  echo fixed > verify.state
+  echo '⛔ APPROVAL-REQUEST: new repair action — independently gated fixture' > "$out"
 elif test "$FAKE_CODEX_MODE" = worktree && test "$n" = 2; then
   case "$prompt" in *"Do NOT stage or commit"*) ;; *) exit 9 ;; esac
   echo implemented > implementation.txt
@@ -2293,6 +2313,136 @@ printf '{{"is_error":false,"result":"review ok","structured_output":{{"verdict":
         self.assertIn("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", baton)
         self.assertIn("codex exec resume", baton)
 
+    def test_push_rejects_target_advanced_during_local_verification(self):
+        tmp, root, env = self.make_repo()
+        self.addCleanup(tmp.cleanup)
+        self.prepare_remote(tmp, root)
+        remote = Path(tmp.name) / "remote.git"
+        upstream = Path(tmp.name) / "upstream"
+        run("git", "clone", "-q", "--branch", "main", str(remote), str(upstream), check=True)
+        run(
+            "git", "-C", str(upstream), "-c", "user.name=Test", "-c", "user.email=test@invalid",
+            "commit", "--allow-empty", "-qm", "upstream advance", check=True,
+        )
+        config = root / ".ai/orchestrate.toml"
+        config.parent.mkdir()
+        command = ["git", "-C", str(upstream), "push", "-q", "origin", "HEAD:refs/heads/main"]
+        config.write_text("test_cmd = " + json.dumps(command) + "\n")
+
+        result = run(
+            "bash", str(root / "scripts/orchestrate.sh"), "t", "PLAN-t.md", cwd=root,
+            env={**env, "FAKE_CODEX_MODE": "success", "FAKE_GH_PR": "1"},
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("does not include current origin/main", result.stderr)
+        self.assertTrue((Path(env["HOME"]) / ".orchestrate/artifacts/repo-t/verify-test.log").is_file())
+        self.assertEqual(run("git", "show", "HEAD:implementation.txt", cwd=root, check=True).stdout,
+                         "implemented\n")
+        self.assertNotEqual(
+            run("git", "--git-dir", str(remote), "show-ref", "--verify", "refs/heads/orch/t").returncode, 0,
+        )
+
+    def test_push_rejects_different_origin_push_destination(self):
+        tmp, root, env = self.make_repo()
+        self.addCleanup(tmp.cleanup)
+        self.prepare_remote(tmp, root)
+        push_remote = Path(tmp.name) / "push.git"
+        run("git", "init", "-q", "--bare", str(push_remote), check=True)
+        run("git", "remote", "set-url", "--push", "origin", str(push_remote), cwd=root, check=True)
+
+        result = run(
+            "bash", str(root / "scripts/orchestrate.sh"), "t", "PLAN-t.md", cwd=root,
+            env={**env, "FAKE_CODEX_MODE": "success", "FAKE_GH_PR": "1"},
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("origin fetch, origin push, and GitHub PRs must use one repository", result.stderr)
+        self.assertNotEqual(
+            run("git", "--git-dir", str(push_remote), "show-ref", "--verify", "refs/heads/orch/t").returncode,
+            0,
+        )
+
+    def test_pr_delivery_requires_and_uses_matching_github_repository(self):
+        mismatch = "origin fetch, origin push, and GitHub PRs must use one repository"
+        selected_origin = {"FAKE_GH_REPO_URL": "https://github.com/example/fixture"}
+        cases = (
+            ({"GH_REPO": "example/other"}, mismatch),
+            ({"FAKE_GH_REPO_URL": "https://github.com/example/upstream"}, mismatch),
+            (selected_origin, None),
+            ({
+                **selected_origin, "FAKE_FETCH_URL": "https://github.com:443/Example/Fixture.git",
+                "FAKE_PUSH_URL": "ssh://git@" + "github.com:22/example/fixture.git",
+            }, None),
+            ({
+                **selected_origin, "FAKE_PUSH_URL": "ssh://git@" + "github.com:443/example/fixture.git",
+            }, mismatch),
+            ({
+                **selected_origin, "FAKE_FETCH_URL": "https://github.com:22/example/fixture.git",
+            }, mismatch),
+            ({
+                **selected_origin, "FAKE_PUSH_URL": "git@" + "github.com:22/example/fixture.git",
+            }, mismatch),
+        )
+        for selection, expected_error in cases:
+            with self.subTest(selection=selection):
+                tmp, root, env = self.make_repo()
+                with tmp:
+                    self.prepare_remote(tmp, root)
+                    # Report GitHub transport URLs while the actual Git operations stay local.
+                    git = Path(env["PATH"].split(os.pathsep, 1)[0]) / "git"
+                    executable(git, """#!/bin/bash
+case "$*" in
+  "remote get-url --all origin") echo "${FAKE_FETCH_URL:-https://github.com/Example/Fixture.git}" ;;
+  "remote get-url --push --all origin")
+    if test -n "$FAKE_PUSH_URL"; then echo "$FAKE_PUSH_URL"
+    else printf 'git@%s:%s\\n' github.com example/fixture.git
+    fi ;;
+  *) exec "$REAL_GIT" "$@" ;;
+esac
+""")
+                    result = run(
+                        "bash", str(root / "scripts/orchestrate.sh"), "t", "PLAN-t.md", cwd=root,
+                        env={
+                            **env, **selection, "FAKE_CODEX_MODE": "success", "FAKE_GH_PR": "1",
+                            "REAL_GIT": shutil.which("git"),
+                        },
+                    )
+                    remote_branch = run(
+                        "git", "--git-dir", str(Path(tmp.name) / "remote.git"),
+                        "show-ref", "--verify", "refs/heads/orch/t",
+                    )
+                    argv_log = Path(env["HOME"]) / "gh-pr-argv"
+                    if expected_error is None:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(remote_branch.returncode, 0, remote_branch.stderr)
+                        commands = argv_log.read_text().splitlines()
+                        self.assertTrue(commands)
+                        self.assertTrue(all("--repo github.com/example/fixture" in cmd for cmd in commands))
+                    else:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(expected_error, result.stderr)
+                        self.assertNotEqual(remote_branch.returncode, 0)
+                        self.assertFalse(argv_log.exists())
+
+    def test_push_rejects_existing_pr_with_a_different_target(self):
+        tmp, root, env = self.make_repo()
+        self.addCleanup(tmp.cleanup)
+        self.prepare_remote(tmp, root)
+        remote = Path(tmp.name) / "remote.git"
+        run("git", "push", "-q", "origin", "main:refs/heads/release", cwd=root, check=True)
+
+        result = run(
+            "bash", str(root / "scripts/orchestrate.sh"), "t", "PLAN-t.md", cwd=root,
+            env={**env, "FAKE_CODEX_MODE": "success", "FAKE_GH_PR": "1", "FAKE_GH_PR_BASE": "release"},
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("existing PR on orch/t does not target main", result.stderr)
+        self.assertNotEqual(
+            run("git", "--git-dir", str(remote), "show-ref", "--verify", "refs/heads/orch/t").returncode, 0,
+        )
+
     def test_verify_pass_runs_before_push_and_records_metric(self):
         tmp, root, env = self.make_repo()
         self.addCleanup(tmp.cleanup)
@@ -2481,6 +2631,120 @@ printf '{{"is_error":false,"result":"review ok","structured_output":{{"verdict":
         finally:
             subprocess.run(["git", "worktree", "remove", "--force", str(worktree)], cwd=root,
                            check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def test_approved_delivery_resumes_to_handoff_after_target_reconciliation(self):
+        tmp, root, env = self.make_repo(approval_wait_interval=0.05)
+        self.addCleanup(tmp.cleanup)
+        self.prepare_remote(tmp, root)
+        remote = Path(tmp.name) / "remote.git"
+        home = Path(env["HOME"])
+        config = root / ".ai/orchestrate.toml"
+        config.parent.mkdir()
+        command = [
+            "python3", "-c",
+            "from pathlib import Path; assert Path('implementation.txt').is_file(); "
+            "Path.home().joinpath('verify-count').open('a').write('verified\\n')",
+        ]
+        config.write_text(f"test_cmd = {json.dumps(command)}\n")
+        fixture_env = {**env, "FAKE_CODEX_MODE": "approval-worktree", "FAKE_GH_PR": "1", "FAKE_GH_CREATE": "1"}
+        first = run(
+            "bash", str(root / "scripts/orchestrate.sh"), "--timeout", "1", "t", "PLAN-t.md", cwd=root,
+            env={**fixture_env, "ORCH_WORKTREE": "1"},
+        )
+        self.assertEqual(first.returncode, 2, first.stderr)
+        status_path = home / ".orchestrate/runs/repo-t.json"
+        worktree = Path(json.loads(status_path.read_text())["cwd"])
+        self.addCleanup(run, "git", "worktree", "remove", "--force", str(worktree), cwd=root)
+        run("git", "commit", "--allow-empty", "-qm", "upstream advance", cwd=root, check=True)
+        run("git", "push", "-q", "origin", "main", cwd=root, check=True)
+        self.answer_approval(env, "Approve and continue")
+
+        resume = ["bash", str(worktree / "scripts/orchestrate.sh"), "--resume", "--timeout", "1", "t", "PLAN-t.md"]
+        blocked = run(*resume, cwd=worktree, env=fixture_env)
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("does not include current origin/main", blocked.stderr)
+        self.assertNotEqual(
+            run("git", "--git-dir", str(remote), "show-ref", "--verify", "refs/heads/orch/t").returncode, 0,
+        )
+        paused = json.loads(status_path.read_text())
+
+        run("git", "merge", "--no-edit", "origin/main", cwd=worktree, check=True)
+
+        # Older drivers could leave a terminal run with its approval checkpoint intact.
+        legacy = {**paused, "status": "failed"}
+        status_path.write_text(json.dumps(legacy))
+        rejected = run(*resume, cwd=worktree, env=fixture_env)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("cannot resume delivery from status 'failed'", rejected.stderr)
+        self.assertEqual(json.loads(status_path.read_text()), legacy)
+        self.assertNotEqual(
+            run("git", "--git-dir", str(remote), "show-ref", "--verify", "refs/heads/orch/t").returncode, 0,
+        )
+        status_path.write_text(json.dumps(paused))
+
+        resumed = run(*resume, cwd=worktree, env=fixture_env)
+
+        self.assertEqual(resumed.returncode, 0, f"stdout={resumed.stdout!r} stderr={resumed.stderr!r}")
+        finished = json.loads(status_path.read_text())
+        self.assertEqual(finished["status"], "handoff")
+        self.assertEqual(paused["status"], "paused")
+        self.assertEqual(paused["checkpoint"], {"name": "approval_granted", "continuation": "push_pr"})
+        self.assertIsNone(paused["gate"])
+        self.assertEqual(finished["resumedFrom"], "paused")
+        self.assertIsNone(finished["checkpoint"])
+        self.assertEqual(finished["lastGateAnswer"], paused["lastGateAnswer"])
+        self.assertEqual(finished["pr"]["number"], "42")
+        pr_calls = (home / "gh-pr-argv").read_text().splitlines()
+        self.assertEqual(sum(call.startswith("create ") for call in pr_calls), 1)
+        self.assertEqual([step["state"] for step in finished["steps"][2:5]], ["done", "done", "active"])
+        self.assertTrue(Path(finished["review"]["baton"]).is_file())
+        self.assertEqual((home / "codex-count").read_text().strip(), "2")
+        self.assertEqual((home / "verify-count").read_text().splitlines(), ["verified", "verified"])
+        self.assertEqual(
+            run("git", "--git-dir", str(remote), "rev-parse", "refs/heads/orch/t", check=True).stdout,
+            run("git", "rev-parse", "HEAD", cwd=worktree, check=True).stdout,
+        )
+
+    def test_new_repair_approval_invalidates_previous_delivery_approval(self):
+        tmp, root, env = self.make_repo(approval_wait_interval=0.05)
+        self.addCleanup(tmp.cleanup)
+        self.prepare_remote(tmp, root)
+        remote = Path(tmp.name) / "remote.git"
+        home = Path(env["HOME"])
+        config = root / ".ai/orchestrate.toml"
+        config.parent.mkdir()
+        command = ["python3", "-c", "from pathlib import Path; assert Path('verify.state').read_text().strip() == 'fixed'"]
+        config.write_text(f"test_cmd = {json.dumps(command)}\n")
+        fixture_env = {**env, "FAKE_CODEX_MODE": "approval-worktree", "FAKE_GH_PR": "1", "FAKE_REPAIR_APPROVAL": "1"}
+        first = run(
+            "bash", str(root / "scripts/orchestrate.sh"), "--timeout", "1", "t", "PLAN-t.md", cwd=root,
+            env={**fixture_env, "ORCH_WORKTREE": "1"},
+        )
+        self.assertEqual(first.returncode, 2, first.stderr)
+        status_path = home / ".orchestrate/runs/repo-t.json"
+        worktree = Path(json.loads(status_path.read_text())["cwd"])
+        self.addCleanup(run, "git", "worktree", "remove", "--force", str(worktree), cwd=root)
+        self.answer_approval(env, "Approve and continue")
+        resume = ["bash", str(worktree / "scripts/orchestrate.sh"), "--resume", "--timeout", "1", "t", "PLAN-t.md"]
+
+        blocked = run(*resume, cwd=worktree, env=fixture_env)
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("requires approval before continuing", blocked.stderr)
+        run(*command, cwd=worktree, env=fixture_env, check=True)
+        blocked_status = json.loads(status_path.read_text())
+
+        retried = run(*resume, cwd=worktree, env=fixture_env)
+
+        self.assertNotEqual(retried.returncode, 0)
+        self.assertIn("no resumable push/PR checkpoint", retried.stderr)
+        self.assertEqual(blocked_status["status"], "failed")
+        self.assertIsNone(blocked_status["checkpoint"])
+        self.assertEqual(json.loads(status_path.read_text()), blocked_status)
+        self.assertEqual((home / "codex-count").read_text().strip(), "3")
+        self.assertFalse((home / "gh-pr-argv").exists())
+        self.assertNotEqual(
+            run("git", "--git-dir", str(remote), "show-ref", "--verify", "refs/heads/orch/t").returncode, 0,
+        )
 
     def test_resume_uses_atomic_snapshot_not_stale_independent_metrics(self):
         tmp, root, env = self.make_repo()

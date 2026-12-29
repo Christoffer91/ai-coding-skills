@@ -10,11 +10,9 @@ deploy_authorized = false
 # redirects, globs, and environment assignments are not shell syntax here.
 # Uncomment only commands that exist in this trusted local checkout.
 #
-# COST TIP (private repos): these run LOCALLY before push. Filling them in is the
-# main lever for keeping GitHub Actions minutes low — the loop catches failures
-# here instead of pushing broken commits that trigger your remote CI. Pair with a
-# `concurrency: cancel-in-progress` block in the target repo's workflows so the
-# fix loop's later pushes cancel superseded runs. See references/auto-deploy-safety.md.
+# Run applicable checks on the combined work after refreshing and reconciling
+# the target branch. Batch known fixes into one push per review round. See
+# references/auto-deploy-safety.md for CI budget guidance.
 # test_cmd  = ["python3", "-m", "unittest", "discover", "-s", "tests", "-v"]
 # build_cmd = ["npm", "run", "build"]
 # eval_cmd  = ["python3", "scripts/eval.py"]
@@ -25,7 +23,7 @@ deploy_authorized = false
 # auto_merge   = false
 
 ci_gate     = true
-max_iter    = 3
+max_iter    = 3  # Optional stricter in-session review cap. Driver handoff defaults to 3.
 sandbox     = "workspace-write"
 exec_effort = "medium"
 

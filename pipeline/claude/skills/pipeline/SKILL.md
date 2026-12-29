@@ -76,6 +76,14 @@ Before marking complete:
 ### 5. Final Output
 Produce a summary with files changed, coverage matrix, commands run, risk summary, PR readiness.
 
+## PR delivery
+
+Keep one active PR per dependency chain. Prepare dependent changes locally and wait until all
+prerequisite PRs have passed required checks and reviews and merged before pushing or opening the
+dependent PR. Independent PRs may proceed in parallel. Batch known fixes into one push per review
+round. Before every push, refresh the PR target branch, reconcile upstream changes, and verify the
+combined result locally.
+
 ## Output Format
 ```
 ## Pipeline Report

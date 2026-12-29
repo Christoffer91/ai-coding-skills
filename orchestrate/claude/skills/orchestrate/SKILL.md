@@ -42,6 +42,15 @@ For an in-session gate, call `PushNotification` once with an actionable sentence
    `AskUserQuestion` (live dashboard / + watchdog / no thanks) and point to the package's
    `install.sh` or README "What do you actually need?". Respect a no: never re-ask in later runs.
 
+## PR delivery
+
+Keep one active PR per dependency chain. Prepare dependent changes locally and wait until all
+prerequisite PRs have passed required checks and reviews and merged before pushing or opening the
+dependent PR. Independent PRs may proceed in parallel. Batch known fixes into one push per review
+round. Before every push, refresh the PR target branch, reconcile upstream changes, and verify the
+combined result locally. Confirm the prerequisite PR status before starting the push-capable
+driver or invoking `--resume`.
+
 ## Steps 1–4 — plan and execute
 
 1. Write or validate `PLAN-<topic>.md` — **always spec-driven**, per `references/spec-template.md` (context, files in scope, numbered fixes with file paths, runnable acceptance, out-of-scope, commit subject). Planner: Fable 5 (medium) when available; otherwise draft with gpt-5.6-sol at ultra (read-only) and validate in-session before proceeding. No implementation without a complete spec. For unfamiliar or multi-area scope, fan out read-only Explore subagents for repo reconnaissance before writing the spec — the spec quality ceiling is the recon quality.
@@ -53,16 +62,24 @@ For an in-session gate, call `PushNotification` once with an actionable sentence
 scripts/orchestrate.sh --resume --timeout 0 <topic> PLAN-<topic>.md
 ```
 
-On approval, push `orch/<topic>`, open/locate the PR, write `HANDOFF-CLAUDE-review-<topic>.md`, record its absolute path plus PR/session metadata in run JSON, notify once, and stop.
+After verification, the driver checks that the verified branch contains the current target tip,
+including on resume. Reconcile missing upstream changes locally and rerun verification before
+publishing. If an approved run is blocked before a remote write, it pauses and retains its
+approval. Resolve the blocker and use the same `--resume` command from the recorded worktree
+to rerun verification. A new approval request during repair ends that continuation and requires
+a new authorization. The driver uses the default branch as its PR target and stops if the target
+cannot be refreshed or an existing open PR has a different base. Once the gates pass, the driver
+pushes `orch/<topic>`, opens or locates the PR, writes `HANDOFF-CLAUDE-review-<topic>.md`, records
+its absolute path plus PR and session metadata in run JSON, notifies once, and stops.
 
 ## Review entry — steps 5–7
 
 Invoke `/orchestrate review <topic>` in the repo. From another cwd use `/orchestrate review <topic> --repo /absolute/repo/path`.
 
 1. Resolve the repo root, then select the single run JSON whose topic matches and whose recorded repo/worktree belongs to that git common directory. If zero or multiple match, stop and request the exact run ID; topic alone must never guess across repos.
-2. Require `status=handoff`, a PR number/URL, implementation session ID, review metadata, and a readable absolute baton path. Verify the baton topic/PR/branch agrees with run JSON and `gh pr view`; reject stale or mismatched metadata.
+2. Require `status=handoff`, a PR number/URL, implementation session ID, review metadata, and a readable absolute baton path. Verify the baton topic/PR/branch agrees with run JSON and `gh pr view <url>`, and confirm the baton base against `baseRefName`; reject stale or mismatched metadata.
 3. After the explicit user review command, run `orchestrate-status resume --id <id> --reason "explicit user review resume"`, then set step 5 active. The resume transition clears stale watchdog state while preserving PR/review metadata; a bare `step` is rejected while the run is still in `handoff`. The Live-status rule "emit at each real transition" applies to the review leg too: step 5 `done` after the verdict, step 6 `active`/`done` per fix round, step 7 `active` at the deploy decision — and the review-count metrics below are mandatory, not optional.
-4. Review `gh pr diff <n>` for correctness, taste, security, tests, and contract. Categorize blocking/notable/nit. For large diffs (>~500 lines or ≥3 REQUIRED coverage lenses), fan the review into parallel subagent lenses (correctness / security / tests) and synthesize into the single verdict — never ship parallel verdicts. At the end of each review pass, record integer outcome counts with `orchestrate-status metric --id <id> --key review.blocking --value N` and `--key review.notable --value N`.
+4. Review `gh pr diff <url>` for correctness, taste, security, tests, and contract. Categorize blocking/notable/nit. For large diffs (>~500 lines or ≥3 REQUIRED coverage lenses), fan the review into parallel subagent lenses (correctness / security / tests) and synthesize into the single verdict — never ship parallel verdicts. At the end of each review pass, record integer outcome counts with `orchestrate-status metric --id <id> --key review.blocking --value N` and `--key review.notable --value N`.
 5. With no blocking findings, continue to step 7. Otherwise increment `review.iteration` in run JSON and resume the exact implementation session:
 
 ```bash
@@ -71,7 +88,11 @@ codex exec resume <session-id> -c model_reasoning_effort=medium \  # medium is i
   </dev/null > /tmp/orch-fix.md
 ```
 
-6. Commit linked-worktree edits outside the sandbox, push to the same PR, and repeat review. Stop and escalate after `maxIterations` (default 3).
+6. Apply the round's known accepted findings together. Refresh the PR's actual target branch,
+   reconcile upstream changes, and run the applicable local checks on the combined result. Commit
+   linked-worktree edits outside the sandbox, push the round once to the same PR with applicable
+   approval, and repeat review. Stop and escalate at `maxIterations` (default 3) or a stricter
+   repo limit.
 7. For deploy, apply `/risk-assess` plus `references/auto-deploy-safety.md`. Merge/deploy only when user-set `deploy_authorized=true`, risk is low, CI is green, the PR is mergeable, and a deploy mechanism is configured. Otherwise hand deploy to the user.
 8. **Terminal emit — mandatory.** However steps 5–7 end, close the run on the dashboard:
    refresh the recorded PR first from the verified `gh pr view` result with
