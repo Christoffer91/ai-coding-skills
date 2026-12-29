@@ -240,6 +240,61 @@ print_step_command() { # <role> <sandbox> <effort>
   fi
 }
 
+# Bind the PR operation to the same repository as both Git transports.
+delivery_repository() {
+  (
+    git remote get-url --all origin &&
+    git remote get-url --push --all origin &&
+    gh repo view --json url --jq .url
+  ) 2>/dev/null | "$VERIFY_PYTHON" -I -c '
+import os
+import re
+import sys
+
+urls = sys.stdin.read().splitlines()
+if len(urls) != 3 or not all(urls):
+    raise SystemExit(1)
+fetch_url, push_url, gh_url = urls
+# Local bare fixtures report their absolute path as the selected repository.
+if fetch_url == push_url == gh_url and os.path.isabs(fetch_url):
+    raise SystemExit(0)
+
+pattern = re.compile(
+    r"(?:https://(?:[^/@\s]+@)?|ssh://git@|(?P<scp>git@))"
+    r"(?P<host>[A-Za-z0-9][A-Za-z0-9.-]+)(?(scp):|/)"
+    r"(?P<owner>[A-Za-z0-9-]+)/(?P<repo>[A-Za-z0-9_.-]+)/?"
+)
+
+
+def repository(url):
+    match = pattern.fullmatch(url)
+    if not match:
+        raise SystemExit(1)
+    repo = match["repo"].lower()
+    if repo.endswith(".git"):
+        repo = repo[:-4]
+    if repo in ("", ".", ".."):
+        raise SystemExit(1)
+    return "/".join((match["host"].lower(), match["owner"].lower(), repo))
+
+
+origin = repository(fetch_url)
+if fetch_url != push_url and (not origin.startswith("github.com/") or origin != repository(push_url)):
+    raise SystemExit(1)
+if origin != repository(gh_url):
+    raise SystemExit(1)
+print(origin)
+'
+}
+
+github_pr() {
+  if [[ -n "$DELIVERY_REPO" ]]; then
+    gh pr "$@" --repo "$DELIVERY_REPO"
+  else
+    gh pr "$@"
+  fi
+}
+
 if [[ "$DRY" == "1" ]]; then
   BASE="$(local_base)"
   echo "== orchestrate dry-run: $TOPIC =="
@@ -257,7 +312,9 @@ if [[ "$DRY" == "1" ]]; then
       die "invalid verify configuration: $VERIFY_CONFIG"
     echo "+ verify $verify_name (${VERIFY_TIMEOUT}s): $verify_display"
   done <<< "$VERIFY_NAMES"
-  echo "+ git push -u origin '$BRANCH'"
+  echo "+ confirm GitHub selects the origin repository and any open PR targets '$BASE'"
+  echo "+ check current 'origin/$BASE' is included in the verified branch"
+  echo "+ git push -u origin 'refs/heads/$BRANCH:refs/heads/$BRANCH'"
   echo "+ gh pr create --base '$BASE' --head '$BRANCH' --fill"
   exit 0
 fi
@@ -270,6 +327,7 @@ git fetch origin -q 2>/dev/null || true
 BASE="$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null | sed 's@^origin/@@' || true)"
 [[ -n "$BASE" ]] || BASE="$(gh repo view --json defaultBranchRef -q .defaultBranchRef.name 2>/dev/null || true)"
 [[ -n "$BASE" ]] || BASE="main"
+[[ "$BRANCH" != "$BASE" ]] || die "task branch must differ from the PR target: $BASE"
 
 is_linked_worktree() {
   local git_dir common_dir
@@ -1105,19 +1163,40 @@ if [[ "$DEDICATED_WORKTREE" == "1" ]]; then
 else
   [[ "$AHEAD" -ge 1 ]] || die "Codex committed nothing on $BRANCH (see $IMPL) — aborting."
 fi
-TEST_DELTA="$("$VERIFY_PYTHON" "$VERIFY_HELPER" classify --repo "$(pwd -P)" --base-ref "origin/$BASE")" || \
+VERIFIED_HEAD="$(git rev-parse --verify 'HEAD^{commit}')" || die "could not resolve the verified commit"
+TARGET_REF="refs/heads/$BASE"
+TARGET_TRACKING_REF="refs/remotes/origin/$BASE"
+git check-ref-format "$TARGET_REF" || die "invalid PR target branch: $BASE"
+DELIVERY_REPO="$(delivery_repository)" || \
+  die "origin fetch, origin push, and GitHub PRs must use one repository; check origin and the current GitHub repository selection"
+EXISTING_PR_BASE="$(github_pr list --state open --head "$BRANCH" --json baseRefName,isCrossRepository \
+  --jq '.[] | select(.isCrossRepository | not) | .baseRefName')" || \
+  die "could not check the target of an existing PR; push/PR skipped"
+[[ -z "$EXISTING_PR_BASE" || "$EXISTING_PR_BASE" == "$BASE" ]] || \
+  die "existing PR on $BRANCH does not target $BASE; push/PR skipped"
+GIT_TERMINAL_PROMPT=0 git fetch --quiet --no-tags origin "$TARGET_REF:$TARGET_TRACKING_REF" || \
+  die "could not refresh origin/$BASE; push/PR skipped"
+CURRENT_TARGET="$(git rev-parse --verify "$TARGET_TRACKING_REF^{commit}")" || \
+  die "could not resolve current origin/$BASE; push/PR skipped"
+git --no-replace-objects merge-base --is-ancestor "$CURRENT_TARGET" "$VERIFIED_HEAD" || \
+  die "verified commit does not include current origin/$BASE; reconcile locally and rerun verification before publishing"
+TEST_DELTA="$("$VERIFY_PYTHON" "$VERIFY_HELPER" classify --repo "$(pwd -P)" --base-ref "$CURRENT_TARGET")" || \
   die "could not classify test delta against origin/$BASE"
 emit metric --id "$RUN_ID" --key testDelta --value "$TEST_DELTA"
 TEST_DELTA_WARNING=""
 if [[ "$TEST_DELTA" == "src-only" ]]; then
   TEST_DELTA_WARNING="- ⚠ diff changes source but no tests — scrutinize coverage"
 fi
-git push -u origin "$BRANCH" || die "git push failed"
-gh pr view "$BRANCH" >/dev/null 2>&1 || \
-  gh pr create --base "$BASE" --head "$BRANCH" --fill >/dev/null || \
-    { sleep 5; gh pr create --base "$BASE" --head "$BRANCH" --fill >/dev/null; } || die "gh pr create failed"  # retry once: transient TLS/API blips
-PR_NUM="$(gh pr view "$BRANCH" --json number -q .number)"
-PR_URL="$(gh pr view "$BRANCH" --json url -q .url)"
+PUSH_REF="refs/heads/$BRANCH"
+[[ "$(git symbolic-ref --quiet HEAD)" == "$PUSH_REF" && \
+   "$(git rev-parse --verify "$PUSH_REF^{commit}")" == "$VERIFIED_HEAD" ]] || \
+  die "verified branch or commit changed before push"
+git push -u origin "$PUSH_REF:$PUSH_REF" || die "git push failed"
+github_pr view "$BRANCH" >/dev/null 2>&1 || \
+  github_pr create --base "$BASE" --head "$BRANCH" --fill >/dev/null || \
+    { sleep 5; github_pr create --base "$BASE" --head "$BRANCH" --fill >/dev/null; } || die "gh pr create failed"  # retry once: transient TLS/API blips
+PR_NUM="$(github_pr view "$BRANCH" --json number -q .number)"
+PR_URL="$(github_pr view "$BRANCH" --json url -q .url)"
 emit pr --id "$RUN_ID" --number "$PR_NUM" --url "$PR_URL"
 emit step --id "$RUN_ID" --n 4 --state done
 emit step --id "$RUN_ID" --n 5 --state active
@@ -1130,7 +1209,7 @@ cat > "$BATON" <<EOF
 - Review PR #${PR_NUM} (${PR_URL}) on branch ${BRANCH} (base ${BASE}). Lens: correctness, taste, security, contract.
 
 ## Read First
-- \`gh pr diff ${PR_NUM}\`
+- \`gh pr diff ${PR_URL}\`
 - Codex critique: ${CRIT}
 - Codex implementation notes: ${IMPL}
 - Codex implementation session: ${IMPL_SESSION_ID}

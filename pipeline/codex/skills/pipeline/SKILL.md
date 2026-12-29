@@ -367,6 +367,14 @@ Routing guidance (common cases):
    - Ask before any SAFETY GATE action or before expanding beyond an explicit command allowlist.
    - Record command outcomes as `command -> PASS/FAIL` when a continuity track is used.
 
+#### PR delivery
+
+Keep one active PR per dependency chain. Prepare dependent changes locally and wait until all
+prerequisite PRs have passed required checks and reviews and merged before pushing or opening the
+dependent PR. Independent PRs may proceed in parallel. Batch known fixes into one push per review
+round. Before every push, refresh the PR target branch, reconcile upstream changes, and verify the
+combined result locally.
+
 ### H) LONG-RUNNING CADENCE (milestones + stop conditions)
 1. After each milestone (plan agreed, reviews done, implementation done, verification done), update the chosen continuity track with:
    - What changed

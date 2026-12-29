@@ -46,7 +46,7 @@ deploy_cmd   = "npm run deploy"     # command run on auto-deploy; absent => huma
 deploy_skill = "azf-deploy"         # OR name a deploy skill instead of a raw command
 deploy_via   = "git-merge"          # OR for git-integrated hosts (Vercel/Netlify): merging main IS the deploy
 ci_gate      = true                 # require gh pr checks green before deploy (default true)
-max_iter     = 3                    # review<->fix loop cap (default 3)
+max_iter     = 3                    # optional in-session review cap, at most the handoff default of 3
 sandbox      = "workspace-write"    # codex exec sandbox for step 3 (default workspace-write)
 exec_effort  = "medium"             # gpt-5.6-sol reasoning effort for implement/fix (critique + review stay xhigh)
 auto_merge   = false                # merge the PR before deploy (default false: leave merge to user unless low-risk+green)
@@ -59,22 +59,19 @@ auto_merge   = false                # merge the PR before deploy (default false:
 - Otherwise leave the PR open for the user to merge; report it's ready.
 
 ## Keeping GitHub Actions cost down on private repos
-The skill adds no workflows, but branch-per-task + PR-always means each `orch/<topic>`
-push triggers the target repo's existing CI, and the review↔fix loop pushes up to
-`max_iter` more times — so one run can trigger CI several times. On private repos those
-minutes bill against the free tier (macOS runners at 10×). Levers, most effective first:
 
-1. **Fill in `test_cmd`/`build_cmd`/`eval_cmd`.** They run locally in the worktree before
-   push, so failures are caught off-Actions and the fix loop converges in fewer pushes.
-2. **Add a `concurrency` block to the target repo's workflows** so each fix push cancels the
-   superseded run — you pay for the latest push only:
-   ```yaml
-   concurrency:
-     group: ci-${{ github.ref }}
-     cancel-in-progress: true
-   ```
-   This is the correct fix for the multiplication; switching triggers to `pull_request`
-   does NOT help (it re-fires on every `synchronize`, i.e. every push to the PR branch).
-3. **Keep `deploy_authorized = false`** (the default). The loop then stops at the review
-   handoff instead of polling `gh pr checks` and chasing CI-green in a tight loop.
-4. For a big diff you can lower `max_iter` to cap how many fix pushes are possible.
+Pushes and PR activity can trigger the repository's configured workflows. Job count and runner
+minutes depend on those workflows. The driver opens the initial PR and records a review cap of
+three in the handoff. The in-session reviewer honors that cap and any stricter repo limit. Treat
+the cap as a limit on review work and use the repository's CI budget to decide when another push
+is warranted.
+
+1. Keep prerequisite PRs ahead of dependent PRs. Wait for required checks, reviews, and merges
+   before publishing dependent work. Independent PRs can proceed in parallel.
+2. Batch known fixes into one push per review round. Refresh the PR target, reconcile upstream
+   changes, and verify the combined result locally. Use trusted `test_cmd`, `build_cmd`, and
+   `eval_cmd` entries when applicable.
+3. Use existing required checks to verify the published result. Run implementation and debugging
+   checks locally. Follow repo authorization for manual dispatch, reruns, and workflow changes.
+4. An existing concurrency policy can reduce duplicate work by cancelling superseded runs.
+   Budget for minutes they already used and for runs that completed before cancellation.

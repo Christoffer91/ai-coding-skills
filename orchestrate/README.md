@@ -74,6 +74,14 @@ Repo-local `test_cmd`, `build_cmd`, and `eval_cmd` entries add an independent pr
 
 1. Plan (Sol) → 2. Critique (fresh Sol) → 3. Implement (Terra, sandboxed) → 4. Open PR → 5. One risk-tiered final review → 6. Apply verified edits → 7. Deploy (separately gated).
 
+## PR delivery
+
+Keep one active PR per dependency chain. Prepare dependent changes locally and wait until all
+prerequisite PRs have passed required checks and reviews and merged before pushing or opening the
+dependent PR. Independent PRs may proceed in parallel. Batch known fixes into one push per review
+round. Before every push, refresh the PR target branch, reconcile upstream changes, and verify the
+combined result locally.
+
 ## Safety
 
 - Branch-per-task; PR always; never direct-push to `main`.
@@ -81,6 +89,10 @@ Repo-local `test_cmd`, `build_cmd`, and `eval_cmd` entries add an independent pr
 - Approval markers block push/PR and persist across timeout/restart without rerunning Codex.
 - Auto-deploy requires user-set `deploy_authorized = true`, low risk, green CI, a mergeable PR, and a configured deploy mechanism.
 - The review↔fix loop is capped at three iterations by default.
+- The driver checks the current default-branch tip before push, including on resume. Delivery
+  requires the tip in the verified commit and the same base on any existing open PR.
+- The driver checks that Git fetch, Git push, and GitHub PR operations use the same repository.
+  It accepts matching origin URLs and equivalent GitHub.com HTTPS and SSH URLs.
 
 ## Layout
 

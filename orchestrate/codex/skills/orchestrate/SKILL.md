@@ -104,6 +104,14 @@ Sol review, and external Claude review are alternatives by default, not a stack 
 
 Read [references/model-routing.md](references/model-routing.md) before spawning agents.
 
+## PR delivery
+
+Keep one active PR per dependency chain. Prepare dependent changes locally and wait until all
+prerequisite PRs have passed required checks and reviews and merged before pushing or opening the
+dependent PR. Independent PRs may proceed in parallel. Batch known fixes into one push per review
+round. Before every push, refresh the PR target branch, reconcile upstream changes, and verify the
+combined result locally.
+
 ## Workflow
 
 1. Normalize goal, non-goals, constraints, acceptance criteria, mode, and the canonical action grants.
@@ -137,9 +145,10 @@ Read [references/model-routing.md](references/model-routing.md) before spawning 
     security-critical work. Fable is exceptional and explicit. Follow
     [references/claude-final-review.md](references/claude-final-review.md) for any external lane. Treat all findings as
     advisory: validate them against code, accept real blockers, and reject false findings with concrete
-    evidence. Route accepted in-scope blockers to the executor, reverify, and push the fix to the same
-    PR when `pr_write` remains valid. Reverify accepted fixes, but do not automatically call another
-    external reviewer. Cap review/fix at three rounds and honor no-progress rules.
+    evidence. Route all known accepted in-scope blockers for the round to the executor. Reconcile with
+    the current target branch and verify the combined fixes, then push them together to the same PR
+    when the matching grants remain valid. Do not automatically call another external reviewer.
+    Cap review/fix at three rounds and honor no-progress rules.
 11. Finish with `verification-before-completion` and refresh PR/check/mergeability evidence. If an
     exact `merge` grant is active and every merge gate is green, merge without another approval prompt.
     If merge is deploy, require the separate deploy grant. Otherwise leave the reviewed PR open and
