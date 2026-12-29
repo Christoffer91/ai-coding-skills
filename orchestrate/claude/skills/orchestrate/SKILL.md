@@ -64,8 +64,11 @@ scripts/orchestrate.sh --resume --timeout 0 <topic> PLAN-<topic>.md
 
 After verification, the driver checks that the verified branch contains the current target tip,
 including on resume. Reconcile missing upstream changes locally and rerun verification before
-publishing. The driver uses the default branch as its PR target and stops if the target cannot
-be refreshed or an existing open PR has a different base. Once the gates pass, the driver
+publishing. If an approved run is blocked before a remote write, it pauses and retains its
+approval. Resolve the blocker and use the same `--resume` command from the recorded worktree
+to rerun verification. A new approval request during repair ends that continuation and requires
+a new authorization. The driver uses the default branch as its PR target and stops if the target
+cannot be refreshed or an existing open PR has a different base. Once the gates pass, the driver
 pushes `orch/<topic>`, opens or locates the PR, writes `HANDOFF-CLAUDE-review-<topic>.md`, records
 its absolute path plus PR and session metadata in run JSON, notifies once, and stops.
 

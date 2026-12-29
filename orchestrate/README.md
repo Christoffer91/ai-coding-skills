@@ -61,7 +61,9 @@ The installer backs up existing skills, installs the Claude skill plus dashboard
 - In Claude Code: `/orchestrate <topic>` with a `PLAN-<topic>.md` spec.
 - Review a handoff: `/orchestrate review <topic>`; the dashboard handoff card can copy this command.
 - Headless Codex leg: `scripts/orchestrate.sh <topic> PLAN.md`.
-- Resume an approval timeout from its recorded worktree: `scripts/orchestrate.sh --resume --timeout 0 <topic> PLAN.md`.
+- Resume an approval timeout or a paused approved delivery from its recorded worktree:
+  `scripts/orchestrate.sh --resume --timeout 0 <topic> PLAN.md`. Resolve any reported blocker
+  before resuming. The driver reuses the approved continuation and reruns local verification.
 - Preview without writes: `ORCH_DRYRUN=1 scripts/orchestrate.sh <topic> PLAN.md`.
 
 Start `dashboard/orchestrate-dashboard` for local status and `dashboard/orchestrate-watchdog` for stale-worker recovery. The dashboard binds to `127.0.0.1` and reads run state from `~/.orchestrate/runs`. `dashboard/orchestrate-codex-sidecar` is an optional, generation- and session-bound liveness adapter for a host that can supply an exact Codex rollout path and initial turn id; it writes a separate lease and never changes run status or completion.
