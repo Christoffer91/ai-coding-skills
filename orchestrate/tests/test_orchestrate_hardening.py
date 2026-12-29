@@ -1583,7 +1583,9 @@ class ClaudeReviewHelperTests(unittest.TestCase):
                     True,
                 )
 class DriverTests(unittest.TestCase):
-    def make_repo(self) -> tuple[tempfile.TemporaryDirectory, Path, dict[str, str]]:
+    def make_repo(
+        self, *, approval_wait_interval: float | None = None,
+    ) -> tuple[tempfile.TemporaryDirectory, Path, dict[str, str]]:
         tmp = tempfile.TemporaryDirectory()
         root = Path(tmp.name) / "repo"
         root.mkdir()
@@ -1594,7 +1596,20 @@ class DriverTests(unittest.TestCase):
         (root / ".gitignore").write_text(".ai/\n")
         status_dir = root / "claude/skills/orchestrate/dashboard"
         status_dir.mkdir(parents=True)
-        os.symlink(STATUS, status_dir / "orchestrate-status")
+        status_entry = status_dir / "orchestrate-status"
+        if approval_wait_interval is None:
+            os.symlink(STATUS, status_entry)
+        else:
+            # Interactive response tests poll more often for their scripted answer.
+            # The real CLI still validates the answer and enforces the timeout.
+            executable(status_entry, f"""#!/usr/bin/env python3
+import runpy
+import sys
+
+if sys.argv[1:2] == ["wait"]:
+    sys.argv.extend(["--interval", {str(approval_wait_interval)!r}])
+runpy.run_path({str(STATUS)!r}, run_name="__main__")
+""")
         (root / "PLAN-t.md").write_text("# plan\n")
         (root / "auth").write_text("exit 0\n")
         (root / "repo").write_text('test "$FAKE_GH_PR" = 1 && echo main\nexit 0\n')
@@ -2092,19 +2107,31 @@ printf '{{"is_error":false,"result":"review ok","structured_output":{{"verdict":
         self.assertEqual(metrics["tokens.coverage.calls.v1"], "0/2")
 
     def test_structured_usage_rejects_malformed_duplicate_and_nonzero_uncovered_attempts(self):
-        for mode, expected_rc in (("malformed-json", 0), ("malformed-number", 0),
-                                  ("multiple-completion", 0), ("malformed-valid", 0),
-                                  ("missing-usage-valid", 0), ("duplicate-valid-invalid", 0),
-                                  ("nonzero-no-usage", 1)):
-            with self.subTest(mode=mode):
-                tmp, root, env = self.make_repo()
-                self.addCleanup(tmp.cleanup)
+        cases = (("malformed-json", 0), ("malformed-number", 0),
+                 ("multiple-completion", 0), ("malformed-valid", 0),
+                 ("missing-usage-valid", 0), ("duplicate-valid-invalid", 0),
+                 ("nonzero-no-usage", 1))
+
+        def run_case(mode):
+            tmp, root, env = self.make_repo()
+            with tmp:
                 self.prepare_remote(tmp, root)
                 proc = run("bash", str(root / "scripts/orchestrate.sh"), "t", "PLAN-t.md", cwd=root,
                            env={**env, "FAKE_CODEX_MODE": mode, "FAKE_GH_PR": "1"})
-                self.assertEqual(proc.returncode == 0, expected_rc == 0, proc.stderr)
-                metrics = json.loads((Path(env["HOME"]) / ".orchestrate/runs/repo-t.json").read_text())["metrics"]
-                self.assertEqual(metrics["tokens.coverage.calls.v1"].split("/")[0], "0")
+                status_path = Path(env["HOME"]) / ".orchestrate/runs/repo-t.json"
+                status = status_path.read_text() if status_path.exists() else None
+                return proc, status
+
+        # Each driver has its own home, status files, Git repository and remote.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            results = {mode: pool.submit(run_case, mode) for mode, _ in cases}
+            for mode, expected_rc in cases:
+                with self.subTest(mode=mode):
+                    proc, status = results[mode].result()
+                    self.assertEqual(proc.returncode == 0, expected_rc == 0, proc.stderr)
+                    self.assertIsNotNone(status, proc.stderr)
+                    metrics = json.loads(status)["metrics"]
+                    self.assertEqual(metrics["tokens.coverage.calls.v1"].split("/")[0], "0")
 
     def test_resumed_atomic_snapshot_overflow_ignores_repair_usage(self):
         tmp, root, env = self.make_repo()
@@ -2571,8 +2598,15 @@ printf '{{"is_error":false,"result":"review ok","structured_output":{{"verdict":
             time.sleep(0.05)
         self.fail("driver did not reach the approval gate within 30s")
 
+    def answer_approval(self, env, choice):
+        answers = Path(env["HOME"]) / ".orchestrate/answers"
+        answers.mkdir(parents=True, exist_ok=True)
+        pending = answers / "repo-t.tmp"
+        pending.write_text(json.dumps({"choice": choice}))
+        pending.replace(answers / "repo-t.json")
+
     def test_approval_marker_without_changes_gates_before_empty_diff_guard(self):
-        tmp, root, env = self.make_repo()
+        tmp, root, env = self.make_repo(approval_wait_interval=0.05)
         self.addCleanup(tmp.cleanup)
         remote = Path(tmp.name) / "remote.git"
         subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
@@ -2598,9 +2632,7 @@ printf '{{"is_error":false,"result":"review ok","structured_output":{{"verdict":
             (worktree / "approved.txt").write_text("approved\n")
             subprocess.run(["git", "add", "approved.txt"], cwd=worktree, check=True)
             subprocess.run(["git", "commit", "-qm", "approved gated action"], cwd=worktree, check=True)
-            answers = Path(env["HOME"]) / ".orchestrate/answers"
-            answers.mkdir(parents=True, exist_ok=True)
-            (answers / "repo-t.json").write_text(json.dumps({"choice": "Approve and continue"}))
+            self.answer_approval(env, "Approve and continue")
 
             stdout, stderr = proc.communicate(timeout=12)
             self.assertEqual(proc.returncode, 0, f"stdout={stdout!r}\nstderr={stderr!r}")
@@ -2617,7 +2649,7 @@ printf '{{"is_error":false,"result":"review ok","structured_output":{{"verdict":
                            check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def test_approval_rejection_stops_without_push(self):
-        tmp, root, env = self.make_repo()
+        tmp, root, env = self.make_repo(approval_wait_interval=0.05)
         self.addCleanup(tmp.cleanup)
         remote = Path(tmp.name) / "remote.git"
         subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
@@ -2632,9 +2664,7 @@ printf '{{"is_error":false,"result":"review ok","structured_output":{{"verdict":
         data = self.wait_for_approval(proc, status_path)
         worktree = Path(data["cwd"])
         try:
-            answers = Path(env["HOME"]) / ".orchestrate/answers"
-            answers.mkdir(parents=True, exist_ok=True)
-            (answers / "repo-t.json").write_text(json.dumps({"choice": "Reject and stop"}))
+            self.answer_approval(env, "Reject and stop")
             stdout, stderr = proc.communicate(timeout=12)
             self.assertEqual(proc.returncode, 3, f"stdout={stdout!r}\nstderr={stderr!r}")
             rejected = json.loads(status_path.read_text())
